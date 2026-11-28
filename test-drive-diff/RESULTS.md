@@ -210,10 +210,38 @@ photo-finish: the runs were not side by side.
   only medium-size direct exercise of the window path besides the
   practice set itself.
 
+## Brick five addendum — the WASM port (29 Nov 2026)
+
+The predicate and the gap solver now run in WASM (chassis exports
+`anchorsInWindow` / `myersGap`); the JS implementations above remain
+as the reference oracle and the counted fallback. Full record:
+`../recipes/brick-five-port.md`. Headlines:
+
+- Gates re-run end to end, all pass: practice 4/4, fuzz 3,020/3,020,
+  and the practice audit is **identical** to the pre-port run above
+  (71,312 accepted / 551 vetoed / 62,437 gap cells). Zero predicate
+  or solver fallbacks anywhere.
+- Predicate agreement vs the BigInt reference: **578,275 windows,
+  zero divergence** (`node agreement.mjs`; ~25 min — the oracle is
+  the cost). The WASM predicate counts nothing: dominators over the
+  shortest-path DAG, route (a) in the recipe.
+- The WASM predicate cap is 1,048,576 cells (JS build: ~4M). Census
+  over all 3,024 cases: **0 middles** in the (1M, 4M] band — the
+  change binds nowhere on this corpus.
+- The intern table is widened to 131,072 slots; the adapter's
+  capacity guard is now 100,000 distinct lines (harness-proven),
+  closing the capacity finding above.
+- Bench (practice, median of 7): **336.6 ms** end-to-end vs ~355 ms
+  for the JS build. Predicate stage ~110 → 49.8 ms; solver stage
+  9.9 ms; intern stage **slower**, ~132 → 164 ms — worst-case
+  scratch reservation (~45 MB of page growth per full-scale case),
+  analysed in the recipe.
+
 ## Files
 
 - `lib.mjs` — tokenize, stored-trace Myers, exact predicate, renderer.
 - `adapter.mjs` — interning routes, decomposition, adapter + monolith.
 - `gates.mjs` — practice gate, fuzz corpora, anchor audit (`node gates.mjs`).
 - `bench.mjs` — benchmarks (`node bench.mjs`).
+- `agreement.mjs` — WASM-vs-BigInt predicate agreement gate (`node agreement.mjs`).
 - `RESULTS.md` — this file.

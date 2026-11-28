@@ -8,7 +8,7 @@
 
 const { build } = require('./wasm-gen.js');
 
-const DATA_OFF = 1048576;
+const DATA_OFF = 4194304;
 
 // ---------- JS references ----------
 
@@ -197,7 +197,7 @@ async function main() {
     b3++;
     if (a !== b) throw new Error(`BRICK3 MISMATCH ${what}: wasm=${a} js=${b}`);
   };
-  const COUNT_U32 = 524288 / 4;
+  const COUNT_U32 = 2097152 / 4;
   const IDS_OFF = DATA_OFF + 2097152; // ids live above the ~1 MiB corpus
 
   // ----- scanIntern correctness -----
@@ -248,8 +248,8 @@ async function main() {
   ];
   for (const [s, label] of edgeCases) await checkScan(Buffer.from(s, 'latin1'), label);
   await checkScan(Buffer.from('x\n'.repeat(5000), 'latin1'), 'duplicate-heavy');
-  // ~30,000 unique lines: inside the 32768-slot table, near its
-  // workable load — the capacity contract's edge, exercised on purpose.
+  // ~30,000 unique lines: the previous table's edge (kept as a
+  // regression corpus — with the widened table it is a light load).
   const manyParts = [];
   for (let i = 0; i < 30000; i++) manyParts.push(`unique line number ${i} with some text\n`);
   for (let i = 0; i < 30000; i += 10) manyParts.push(`unique line number ${i} with some text\n`);
@@ -303,6 +303,23 @@ async function main() {
     eq3(e.commonPrefix(A0, A0, 300), 300, 'cp identical offsets');
   }
   console.log(`brick three correctness: ${b3} checks passed`);
+
+  // ----- brick five capacity proof -----
+  // ~100,000 distinct lines through scanIntern on the widened
+  // 131,072-slot table (76% load), ids matching a JS Map reference —
+  // the kit's own distribution reaches past 30k distinct lines, which
+  // is what forced the widening. Compact lines keep the buffer plus
+  // its id array inside the module's 8 MiB minimum memory, alongside
+  // the ids region above it.
+  {
+    const capParts = [];
+    for (let i = 0; i < 100000; i++) capParts.push(`u${i} pad-pad\n`);
+    for (let i = 0; i < 100000; i += 10) capParts.push(`u${i} pad-pad\n`);
+    const capBuf = Buffer.from(capParts.join(''), 'utf8');
+    const before = b3;
+    await checkScan(capBuf, '100k uniques (brick five capacity)');
+    console.log(`capacity proof: ${b3 - before} checks passed (100,000 distinct lines, widened table)`);
+  }
 
   // ----- benchmark (a): per-line intern calls vs one scanIntern call -----
   // Setup (instantiate + copy) is untimed for both routes; only the
@@ -425,7 +442,7 @@ async function main() {
   const IDS3 = DATA_OFF;
   const A3 = IDS3 + 4 * (linesOld.length + linesNew.length) + 64;
   const B3 = A3 + Buffer.byteLength(textOld) + 64;
-  if (B3 + Buffer.byteLength(textNew) > 4 * 1024 * 1024) throw new Error('bench (c) layout exceeds memory');
+  if (B3 + Buffer.byteLength(textNew) > 8 * 1024 * 1024) throw new Error('bench (c) layout exceeds memory');
   async function routeB() {
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const e = instance.exports;

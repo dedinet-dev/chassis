@@ -2,26 +2,51 @@
 // brick four (unique-anchor candidates, exact-predicate acceptance)
 // over a stored-trace Myers gap solver, rendered byte-exactly.
 //
+// Brick five wiring: the predicate and the gap solver run in WASM
+// (anchorsInWindow / myersGap in the chassis module). The JS
+// implementations in lib.mjs remain as the reference oracle and as
+// the fallback for the two documented over-cap cases (predicate
+// window over PRED_CAP cells — unreachable through the branching
+// below, which caps every window at PRED_CAP — and solver trace
+// overflow); every fallback is counted in the stats, never silent.
+//
 // Interning routes: the chassis WASM table is shared by both texts of
 // a case so ids compare across them. Two documented fallbacks keep
 // the driver total where the chassis contract does not reach:
 //   - lone surrogates in either text (UTF-8 byte equality is not
 //     code-unit equality there) -> JS Map interning;
 //   - more than CAPACITY_SAFE distinct lines in the case (the
-//     32,768-slot table's edge) -> JS Map interning.
-// Ids only need within-case consistency; the adapter downstream of
-// interning is identical on every route.
+//     widened 131,072-slot table's proven load) -> JS Map interning.
+// On the JS routes the ids are copied into WASM memory afterwards,
+// so the ported stages read the same layout on every route. Ids only
+// need within-case consistency; the adapter downstream of interning
+// is identical on every route.
 
 import { createRequire } from 'node:module';
 import { tokenize, myersRuns, acceptedAnchors, renderPatch, appendRun, KEEP } from './lib.mjs';
 
 const require = createRequire(import.meta.url);
-const { build } = require('../wasm-gen.js');
+const {
+  build,
+  DATA_OFF,
+  PRED_CAP,
+  PRED_SCRATCH_PER_CELL,
+  TRACE_CAP_ENTRIES,
+} = require('../wasm-gen.js');
 
-const DATA_OFF = 1_048_576;
-const CAPACITY_SAFE = 29_000;
-/** Cell cap for the exact predicate: (n+1)*(m+1) of a gap. */
-export const PREDICATE_CAP = 4_000_000;
+/** Distinct-line guard for the widened table: the chassis harness
+ *  proves 100,000 distinct lines (76% of 131,072 slots) correct
+ *  through scanIntern; beyond that the adapter takes the JS route. */
+const CAPACITY_SAFE = 100_000;
+/** Cell cap for the exact predicate: (n+1)*(m+1) of a window. This
+ *  is the WASM predicate's cap (brick five), down from the JS
+ *  build's 4M: the port's scratch is 28 bytes per cell, and 1M cells
+ *  bounds it at 28 MiB. Windows the old flow predicated whole (a
+ *  middle of 1M–4M cells) now take the chain path instead — every
+ *  accepted anchor is still exact-predicate-approved, so the
+ *  composition theorem keeps the output byte-identical; only the
+ *  decomposition granularity changes. */
+export const PREDICATE_CAP = PRED_CAP;
 
 const hasLoneSurrogate = (s) =>
   /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
@@ -40,18 +65,58 @@ function internJS(aLines, bLines) {
   return { aIds: ids(aLines), bIds: ids(bLines) };
 }
 
+/**
+ * The WASM port: pred / solve over id-array views. A view's start
+ * index inside its full array is its byteOffset / 4 (the full arrays
+ * are single allocations with byteOffset 0, and every view the
+ * adapter builds is a subarray of one of them).
+ */
+function makePort(ex, mem, L) {
+  let token = 1;
+  const u32 = () => new Uint32Array(mem.buffer);
+  function pred(Aw, Bw, stats) {
+    const t = performance.now();
+    const cnt = ex.anchorsInWindow(
+      L.aIdsOff + Aw.byteOffset, Aw.length,
+      L.bIdsOff + Bw.byteOffset, Bw.length,
+      L.scratchOff, L.predOutOff, token);
+    token = token >= 0x7ffffffe ? 1 : token + 1;
+    let out;
+    if (cnt < 0) {
+      stats.predFallbacks++;
+      out = acceptedAnchors(Aw, Bw);
+    } else {
+      stats.predWasmCalls++;
+      const arr = u32();
+      const base = L.predOutOff >> 2;
+      out = new Array(cnt);
+      for (let k = 0; k < cnt; k++) out[k] = [arr[base + 2 * k], arr[base + 2 * k + 1]];
+    }
+    stats.stageMs.anchors += performance.now() - t;
+    stats.onWindow?.(Aw, Bw);
+    return out;
+  }
+  function solve(Ag, Bg) {
+    const cnt = ex.myersGap(
+      L.aIdsOff + Ag.byteOffset, Ag.length,
+      L.bIdsOff + Bg.byteOffset, Bg.length,
+      L.traceOff, TRACE_CAP_ENTRIES, L.solverOutOff);
+    if (cnt < 0) return null;
+    const arr = u32();
+    const base = L.solverOutOff >> 2;
+    const chunks = new Array(cnt);
+    for (let k = 0; k < cnt; k++) chunks[k] = [arr[base + 2 + 2 * k], arr[base + 3 + 2 * k]];
+    chunks.reverse();
+    const runs = [];
+    for (const [kind, count] of chunks) appendRun(runs, kind, count);
+    return { runs, D: arr[base], cells: arr[base + 1] };
+  }
+  return { pred, solve };
+}
+
 export function internCase(oldText, newText) {
   const aLines = tokenize(oldText);
   const bLines = tokenize(newText);
-  if (hasLoneSurrogate(oldText) || hasLoneSurrogate(newText)) {
-    return { aLines, bLines, ...internJS(aLines, bLines), route: 'js-surrogate' };
-  }
-  // Pre-flight only (untimed, a safety gate — the recipe's capacity
-  // contract): count distinct lines before trusting the table.
-  const distinct = new Set([...aLines, ...bLines]).size;
-  if (distinct > CAPACITY_SAFE) {
-    return { aLines, bLines, ...internJS(aLines, bLines), route: 'js-capacity', distinct };
-  }
   const enc = new TextEncoder();
   const oldBytes = enc.encode(oldText);
   const newBytes = enc.encode(newText);
@@ -63,26 +128,58 @@ export function internCase(oldText, newText) {
   const oldIdsOff = align4(oldOff + oldBytes.length);
   const newOff = align4(oldIdsOff + 4 * aLines.length);
   const newIdsOff = align4(newOff + newBytes.length);
-  const end = newIdsOff + 4 * bLines.length;
+  // Scratch is sized to the largest window this case can predicate:
+  // a sub-rectangle of the (untrimmed) id grid, capped at PRED_CAP.
+  const scratchCells = Math.min((aLines.length + 1) * (bLines.length + 1), PREDICATE_CAP);
+  const scratchOff = align4(newIdsOff + 4 * bLines.length);
+  const predOutOff = scratchOff + PRED_SCRATCH_PER_CELL * scratchCells;
+  const traceOff = predOutOff + 8 * scratchCells;
+  const solverOutOff = traceOff + 4 * TRACE_CAP_ENTRIES;
+  const end = solverOutOff + 8 + 8 * (2 * (aLines.length + bLines.length) + 1);
   if (end > mem.buffer.byteLength) {
     mem.grow(Math.ceil((end - mem.buffer.byteLength) / 65536));
   }
-  const u8 = new Uint8Array(mem.buffer);
-  u8.set(oldBytes, oldOff);
-  const na = ex.scanIntern(oldOff, oldBytes.length, oldIdsOff);
-  u8.set(newBytes, newOff);
-  const nb = ex.scanIntern(newOff, newBytes.length, newIdsOff);
-  if (na !== aLines.length || nb !== bLines.length) {
-    throw new Error(`scanIntern line counts ${na}/${nb} != tokenize ${aLines.length}/${bLines.length}`);
-  }
   const readIds = (off, count) =>
     new Uint32Array(new Uint8Array(mem.buffer, off, 4 * count).slice().buffer);
-  return {
-    aLines, bLines,
-    aIds: readIds(oldIdsOff, na),
-    bIds: readIds(newIdsOff, nb),
-    route: 'wasm', distinct,
-  };
+  let aIds;
+  let bIds;
+  let route;
+  let distinct;
+  if (hasLoneSurrogate(oldText) || hasLoneSurrogate(newText)) {
+    ({ aIds, bIds } = internJS(aLines, bLines));
+    route = 'js-surrogate';
+  } else {
+    // Pre-flight only (untimed in the adapter's own accounting of
+    // the WASM stages, a safety gate — the capacity contract):
+    // count distinct lines before trusting the table.
+    distinct = new Set([...aLines, ...bLines]).size;
+    if (distinct > CAPACITY_SAFE) {
+      ({ aIds, bIds } = internJS(aLines, bLines));
+      route = 'js-capacity';
+    } else {
+      const u8 = new Uint8Array(mem.buffer);
+      u8.set(oldBytes, oldOff);
+      const na = ex.scanIntern(oldOff, oldBytes.length, oldIdsOff);
+      u8.set(newBytes, newOff);
+      const nb = ex.scanIntern(newOff, newBytes.length, newIdsOff);
+      if (na !== aLines.length || nb !== bLines.length) {
+        throw new Error(`scanIntern line counts ${na}/${nb} != tokenize ${aLines.length}/${bLines.length}`);
+      }
+      aIds = readIds(oldIdsOff, na);
+      bIds = readIds(newIdsOff, nb);
+      route = 'wasm';
+    }
+  }
+  if (route !== 'wasm') {
+    const arr = new Uint32Array(mem.buffer);
+    arr.set(aIds, oldIdsOff >> 2);
+    arr.set(bIds, newIdsOff >> 2);
+  }
+  const port = makePort(ex, mem, {
+    aIdsOff: oldIdsOff, bIdsOff: newIdsOff,
+    scratchOff, predOutOff, traceOff, solverOutOff,
+  });
+  return { aLines, bLines, aIds, bIds, route, distinct, port };
 }
 
 export function newStats() {
@@ -91,6 +188,7 @@ export function newStats() {
     middleAnchors: 0, gapAnchors: 0,
     gapD: 0, gapCells: 0, gapsSolved: 0,
     monoD: 0, monoCells: 0,
+    predWasmCalls: 0, predFallbacks: 0, solverWasmCalls: 0, solverFallbacks: 0,
     stageMs: { intern: 0, anchors: 0, gaps: 0, render: 0 },
   };
 }
@@ -144,28 +242,37 @@ function lisChain(cand) {
  *  - gaps between accepted anchors are refined with the predicate
  *    again (under cap) and the leaves are solved with stored-trace
  *    Myers.
+ * Predicate and solver calls go through the WASM port; the JS
+ * implementations are the fallback (counted, never silent).
  */
-export function solveMiddle(A, B, stats) {
+export function solveMiddle(A, B, stats, port) {
   const n = A.length;
   const m = B.length;
   const runs = [];
   if (n === 0 && m === 0) return runs;
-  const pred = (X, Y) => {
-    const t = performance.now();
-    const r = acceptedAnchors(X, Y);
-    stats.stageMs.anchors += performance.now() - t;
-    return r;
-  };
+  const pred = (X, Y) => port.pred(X, Y, stats);
   const solveLeaf = (Ag, Bg) => {
     if (Ag.length === 0 && Bg.length === 0) return;
-    const c = { cells: 0, D: 0 };
     const t = performance.now();
-    const r = myersRuns(Ag, Bg, c);
+    let solved = port.solve(Ag, Bg);
+    let cells;
+    let D;
+    if (solved === null) {
+      stats.solverFallbacks++;
+      const c = { cells: 0, D: 0 };
+      solved = { runs: myersRuns(Ag, Bg, c) };
+      cells = c.cells;
+      D = c.D;
+    } else {
+      stats.solverWasmCalls++;
+      cells = solved.cells;
+      D = solved.D;
+    }
     stats.stageMs.gaps += performance.now() - t;
-    stats.gapCells += c.cells;
-    stats.gapD += c.D;
+    stats.gapCells += cells;
+    stats.gapD += D;
     stats.gapsSolved++;
-    for (const run of r) appendRun(runs, run.kind, run.count);
+    for (const run of solved.runs) appendRun(runs, run.kind, run.count);
   };
 
   let anchors = [];
@@ -247,12 +354,12 @@ function trimIds(aIds, bIds) {
 /** The converged adapter: input {old, new} -> the patch string. */
 export function diffAdapter(input, stats = newStats()) {
   const t0 = performance.now();
-  const { aLines, bLines, aIds, bIds } = internCase(input.old, input.new);
+  const { aLines, bLines, aIds, bIds, port } = internCase(input.old, input.new);
   stats.stageMs.intern += performance.now() - t0;
   const { pre, suf, A, B } = trimIds(aIds, bIds);
   const runs = [];
   if (pre > 0) appendRun(runs, KEEP, pre);
-  for (const r of solveMiddle(A, B, stats)) appendRun(runs, r.kind, r.count);
+  for (const r of solveMiddle(A, B, stats, port)) appendRun(runs, r.kind, r.count);
   if (suf > 0) appendRun(runs, KEEP, suf);
   const t1 = performance.now();
   const out = renderPatch(aLines, bLines, runs);
