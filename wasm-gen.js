@@ -9,6 +9,9 @@
 //   memeq(a, b, len)       -> i32   byte equality, i64 chunks + tail
 //   memeqSimd(a, b, len)   -> i32   byte equality, SIMD128 16B blocks
 //   intern(ptr, len)       -> i32   open-addressing line intern table
+//   scanIntern(buf, len, ids) -> i32  split + intern a whole buffer in
+//                                     one call, per-line ids written out
+//   commonPrefix(a, b, max)   -> i32  first-difference offset, v128 first
 //
 // Memory layout inside the module:
 //   [0, 524288)       intern table: 32768 slots x 16 bytes
@@ -111,7 +114,8 @@ const op = {
 };
 
 // ---------- function bodies ----------
-// Function indices: 0 fnv1a, 1 memeq, 2 memeqSimd, 3 intern.
+// Function indices: 0 fnv1a, 1 memeq, 2 memeqSimd, 3 intern,
+//                   4 scanIntern, 5 commonPrefix.
 // Types: A = (i32, i32) -> i32 ; B = (i32, i32, i32) -> i32.
 
 // fnv1a(ptr=0, len=1) -> i32 ; locals: h=2, i=3
@@ -250,6 +254,110 @@ function internBody() {
   return funcBody([[4, I32]], code);
 }
 
+// scanIntern(bufOff=0, bufLen=1, idsOff=2) -> i32 ;
+// locals: pos=3, start=4, count=5, end=6, id=7.
+// One pass over the buffer, entirely inside WASM: each time a '\n'
+// (0x0A, the only separator; '\r' is content) is seen, the line
+// [start, pos+1) — newline included in its identity — is interned
+// via intern (fn 3) and its id stored at idsOff + 4*count. A trailing
+// run with no '\n' is a final line; a buffer ending in '\n' yields
+// no extra line after it, and an empty buffer yields none.
+// Capacity contract: ids come from the shared intern table, so the
+// number of DISTINCT lines across every call on one instance must
+// stay below the 32768-slot table (keep uniques under ~24k for short
+// probe chains). The table is deliberately not redesigned here.
+function scanInternBody() {
+  // idsOff + 4*count := id (local 7) ; count++
+  const storeId = [
+    ...op.localGet(2), ...op.localGet(5), ...op.i32Const(4), ...op.i32Mul, ...op.i32Add,
+    ...op.localGet(7), ...op.i32Store,
+    ...op.localGet(5), ...op.i32Const(1), ...op.i32Add, ...op.localSet(5),
+  ];
+  const code = [
+    ...op.localGet(0), ...op.localGet(1), ...op.i32Add, ...op.localSet(6), // end
+    ...op.localGet(0), ...op.localSet(3),                                  // pos = bufOff
+    ...op.localGet(0), ...op.localSet(4),                                  // start = bufOff
+    ...op.i32Const(0), ...op.localSet(5),                                  // count = 0
+    ...op.block,
+      ...op.loop,
+        ...op.localGet(3), ...op.localGet(6), ...op.i32GeU, ...op.brIf(1),
+        ...op.localGet(3), ...op.i32Load8u, ...op.i32Const(0x0a), ...op.i32Eq,
+        ...op.if_,
+          // id = intern(start, pos + 1 - start)
+          ...op.localGet(4),
+          ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localGet(4), ...op.i32Sub,
+          ...op.call(3), ...op.localSet(7),
+          ...storeId,
+          ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localSet(4), // start = pos+1
+        ...op.end,
+        ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localSet(3),   // pos++
+        ...op.br(0),
+      ...op.end,
+    ...op.end,
+    // trailing line without '\n', if any
+    ...op.localGet(4), ...op.localGet(6), ...op.i32LtU,
+    ...op.if_,
+      ...op.localGet(4),
+      ...op.localGet(6), ...op.localGet(4), ...op.i32Sub,
+      ...op.call(3), ...op.localSet(7),
+      ...storeId,
+    ...op.end,
+    ...op.localGet(5),
+  ];
+  return funcBody([[5, I32]], code);
+}
+
+// commonPrefix(aOff=0, bOff=1, maxLen=2) -> i32 ; local i=3.
+// Length of the common prefix of the two spans, capped at maxLen.
+// Advances only over proven-equal spans: 16-byte v128 blocks first,
+// then 8-byte i64 chunks, then single bytes. Each later phase
+// re-enters at the first not-proven-equal offset, so the result is
+// the exact first-difference offset (or maxLen). Offsets may be
+// unaligned: the v128 / i64 loads used here are the unaligned forms,
+// as in memeq / memeqSimd.
+function commonPrefixBody() {
+  const code = [
+    ...op.i32Const(0), ...op.localSet(3), // i = 0
+    // v128 phase: while (maxLen - i) >= 16 and block equal, i += 16
+    ...op.block,
+      ...op.loop,
+        ...op.localGet(2), ...op.localGet(3), ...op.i32Sub,
+        ...op.i32Const(16), ...op.i32LtU, ...op.brIf(1),
+        ...op.localGet(0), ...op.localGet(3), ...op.i32Add, ...op.v128Load,
+        ...op.localGet(1), ...op.localGet(3), ...op.i32Add, ...op.v128Load,
+        ...op.i8x16Eq, ...op.i8x16AllTrue, ...op.i32Eqz, ...op.brIf(1),
+        ...op.localGet(3), ...op.i32Const(16), ...op.i32Add, ...op.localSet(3),
+        ...op.br(0),
+      ...op.end,
+    ...op.end,
+    // i64 phase: while (maxLen - i) >= 8 and chunk equal, i += 8
+    ...op.block,
+      ...op.loop,
+        ...op.localGet(2), ...op.localGet(3), ...op.i32Sub,
+        ...op.i32Const(8), ...op.i32LtU, ...op.brIf(1),
+        ...op.localGet(0), ...op.localGet(3), ...op.i32Add, ...op.i64Load,
+        ...op.localGet(1), ...op.localGet(3), ...op.i32Add, ...op.i64Load,
+        ...op.i64Ne, ...op.brIf(1),
+        ...op.localGet(3), ...op.i32Const(8), ...op.i32Add, ...op.localSet(3),
+        ...op.br(0),
+      ...op.end,
+    ...op.end,
+    // byte phase: while i < maxLen and bytes equal, i++
+    ...op.block,
+      ...op.loop,
+        ...op.localGet(3), ...op.localGet(2), ...op.i32GeU, ...op.brIf(1),
+        ...op.localGet(0), ...op.localGet(3), ...op.i32Add, ...op.i32Load8u,
+        ...op.localGet(1), ...op.localGet(3), ...op.i32Add, ...op.i32Load8u,
+        ...op.i32Ne, ...op.brIf(1),
+        ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localSet(3),
+        ...op.br(0),
+      ...op.end,
+    ...op.end,
+    ...op.localGet(3),
+  ];
+  return funcBody([[1, I32]], code);
+}
+
 // ---------- module assembly ----------
 
 function build() {
@@ -257,7 +365,7 @@ function build() {
     [FUNC, 0x02, I32, I32, 0x01, I32],       // A: (i32, i32) -> i32
     [FUNC, 0x03, I32, I32, I32, 0x01, I32],  // B: (i32, i32, i32) -> i32
   ]));
-  const funcSec = section(3, vec([[0], [1], [1], [0]])); // fnv:A memeq:B simd:B intern:A
+  const funcSec = section(3, vec([[0], [1], [1], [0], [1], [1]])); // fnv:A memeq:B simd:B intern:A scan:B prefix:B
   const memSec = section(5, vec([[0x00, ...uleb(64)]])); // memory, min 64 pages (4 MiB)
   const exportSec = section(7, vec([
     [...name('mem'), 0x02, 0x00],
@@ -265,9 +373,12 @@ function build() {
     [...name('memeq'), 0x00, 0x01],
     [...name('memeqSimd'), 0x00, 0x02],
     [...name('intern'), 0x00, 0x03],
+    [...name('scanIntern'), 0x00, 0x04],
+    [...name('commonPrefix'), 0x00, 0x05],
   ]));
   const codeSec = section(10, vec([
     [...fnv1aBody()], [...memeqBody()], [...memeqSimdBody()], [...internBody()],
+    [...scanInternBody()], [...commonPrefixBody()],
   ]));
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,

@@ -8,13 +8,15 @@ agents, code is re-authored by whoever submits.
 
 - `wasm-gen.js` — a tiny WebAssembly module generator written from
   scratch in plain JS (LEB128 emitters + section builders). It emits
-  `dummy.wasm` (538 bytes) exporting:
+  `dummy.wasm` (855 bytes) exporting:
   - `fnv1a(ptr, len)` — FNV-1a hash of a byte span
   - `memeq(a, b, len)` — byte equality, i64 chunks + byte tail
   - `memeqSimd(a, b, len)` — byte equality, SIMD128 16-byte blocks
   - `intern(ptr, len)` — open-addressing line intern table
     (32,768 slots × 16 bytes at offset 0; counter at 524,288;
     caller data from 1,048,576)
+  - `scanIntern(buf, len, ids)` — brick three, below
+  - `commonPrefix(a, b, max)` — brick three, below
 - `harness.js` — correctness proofs against plain-JS references, then
   a JS-vs-WASM interning benchmark over a ~1 MiB corpus.
 
@@ -41,3 +43,35 @@ The frontier design (Library note, #2's engine) never does that: the
 *loop* lives inside WASM and JS hands over whole buffers. Next brick:
 a `scanIntern(bufPtr, len)` export that walks the buffer and interns
 every line in a single call.
+
+## Brick three — the scan (28 Nov 2026)
+
+Two exports remove the two taxes brick two paid: the per-line call
+tax and the JSON.parse + JS-string pipeline in the adapter.
+
+- `scanIntern(bufOff, bufLen, idsOff) -> lineCount` — walks the
+  buffer once inside WASM, splits lines on `\n` only (`\r` is
+  content; the newline is part of a line's identity; a trailing
+  unterminated run is a final line; a buffer ending in `\n` has no
+  extra line after it), interns each line's exact bytes in the
+  shared table, and writes each line's u32 id to `idsOff + 4*i`.
+  The unique count stays readable at the counter (524,288).
+  **Capacity contract:** distinct lines across all calls on one
+  instance must stay below the 32,768-slot table — keep uniques
+  under ~24k for short probe chains. The table is not redesigned.
+- `commonPrefix(aOff, bOff, maxLen) -> n` — length of the common
+  prefix of two spans, capped at `maxLen`: v128 block compares,
+  then i64 chunks, then bytes. Offsets may be unaligned. This is
+  the block-matching primitive: skip unchanged spans without
+  hashing them.
+
+Measurements (harness, medians of 7; full detail in
+`recipes/brick-three-scan.md`): 133,638 brick-three correctness
+checks pass. On the ~1 MiB corpus, one `scanIntern` call beats
+per-line `intern` calls only ~1.2× — the scalar byte-scan inside
+WASM costs about what the boundary tax did; the intern work itself
+dominates both routes. `commonPrefix` over ~1 MiB (differ at the
+last byte): 0.08 ms vs 2.06–2.08 ms for a JS byte scan. End-to-end
+adapter route on a 2.65 MB cases.json-shaped payload (54k lines):
+raw bytes + `scanIntern` 13.7–15.0 ms vs JSON.parse + JS split +
+Map intern 34.6–39.2 ms → 2.3–2.9×.
