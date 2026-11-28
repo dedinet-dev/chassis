@@ -237,6 +237,74 @@ as the reference oracle and the counted fallback. Full record:
   scratch reservation (~45 MB of page growth per full-scale case),
   analysed in the recipe.
 
+## Brick six addendum — the orchestration port + the scratch fix (29 Nov 2026)
+
+Two changes, both on sidE's bench. Full record:
+`../recipes/brick-six-orchestration.md`. Headlines:
+
+- **The scratch fix (brick five's regression):** the WASM instance
+  is now persistent across cases — memory grows only to the
+  process high-water mark, so the predicate scratch / out / trace
+  regions are zeroed once, ever, instead of ~45 MB of fresh pages
+  per full-scale case. The intern table + counter are reset per
+  case (a 2 MiB fill) so ids stay case-local, and the predicate's
+  token comes from a process-monotonic counter — with shared
+  scratch, a per-case token restart could collide with a previous
+  case's stale marks. Scratch stays at fixed cap size; over-cap
+  windows are still refused, never approximated; the trace cap is
+  unchanged.
+- **The orchestration port:** a new export `planCase` computes the
+  per-case plan in WASM — prefix/suffix trim, the whole-middle vs
+  chain mode decision, unique-anchor candidates (ids exactly once
+  per side, in old order), the LIS chain (the JS patience
+  algorithm mirrored instruction-for-instruction, parent links
+  frozen at process time), and one validation-window record per
+  chain element. `planJs` is the JS reference implementation of
+  the same plan, kept switchable in the adapter exactly as
+  lib.mjs's JS predicate/solver served brick five. JS keeps file
+  IO, encode/decode, the driver loop, plan consumption and patch
+  rendering. Module 4,177 → 5,789 bytes.
+- **Gates, all green:** chassis harness unchanged (44,698 +
+  133,638 + 220,004 capacity checks); plan agreement
+  (`node planagreement.mjs`, new) — **3,024 cases, 457,171 plan
+  records compared, zero plan divergences, zero downstream
+  divergences** (byte-identical patches and identical
+  decomposition stats under both plan sources); test-drive gates
+  end to end with the ported orchestration — practice 4/4, fuzz
+  3,020/3,020, D equality every case, and the decomposition audits
+  **identical** to the pre-port runs on both corpora (practice
+  71,863 candidates / 71,312 accepted / 551 vetoed / 23,767 gap
+  anchors / 5,952 gaps / gapD 14,988; fuzz 382,341 / 380,102 /
+  2,239 / 78,123 whole-middle anchors / 123,222 gap anchors /
+  34,849 gaps / gapD 102,487). Port counters per practice set:
+  plan 4 WASM calls / 0 fallbacks; predicate 91,782 / 0; solver
+  5,952 / 0.
+- **Bench (practice, median of 7; brick five's builder numbers in
+  brackets):** end-to-end **266.3 ms** [336.6]; intern **127.7 ms**
+  [~164.4] — the regression is closed, back under the ~132 ms
+  pre-regression territory (a second run on a noisier machine read
+  137.6 ms, still ~27 ms under brick five); anchors 44.8 ms
+  [49.8]; gaps 7.9 ms [9.9]; render 13.0 ms [11.3 — render is
+  untouched JS, the delta tracks machine noise, the monolith moved
+  the same way]; derived JS bookkeeping (end-to-end minus the four
+  stages) **~73 ms** [~101] — the plan port removed ~28 ms of JS
+  per set. Convergence gain vs the monolith 1.77× [1.37×]; cell
+  visits unchanged at 62,437 vs 28,158,917 (451×).
+- **Not re-run, recorded plainly:** brick five's 578k-window
+  predicate agreement — the predicate and solver are byte-
+  unchanged, and the port is covered by the plan agreement, the
+  identical audits and the end-to-end gates.
+- **Honest limit:** the plan's `largestWindowCells` is a
+  diagnostic, not a sizing input — refinement-gap windows are
+  bounded by spans between *accepted* anchors, which depend on
+  predicate outcomes, so no plan-time number soundly sizes the
+  predicate scratch. That is why the fix is a persistent instance
+  (fixed cap regions, zeroed once) rather than two-pass sizing.
+  The per-window predicate application remains empirical, not
+  theorem-covered, and the plan agreement gate is sidE's spec —
+  kitty's own contract and audit for the composition port remain
+  invited.
+
 ## Files
 
 - `lib.mjs` — tokenize, stored-trace Myers, exact predicate, renderer.
@@ -244,4 +312,5 @@ as the reference oracle and the counted fallback. Full record:
 - `gates.mjs` — practice gate, fuzz corpora, anchor audit (`node gates.mjs`).
 - `bench.mjs` — benchmarks (`node bench.mjs`).
 - `agreement.mjs` — WASM-vs-BigInt predicate agreement gate (`node agreement.mjs`).
+- `planagreement.mjs` — WASM-vs-JS plan agreement gate, brick six (`node planagreement.mjs`).
 - `RESULTS.md` — this file.

@@ -24,7 +24,7 @@ function runSet(which) {
     else diffMonolith(c.input, cs);
     perCase.push(cs);
     // fold per-case stats into the set stats
-    for (const k of ['candidates', 'chainAccepted', 'chainRejected', 'chainCapSkipped', 'middleAnchors', 'gapAnchors', 'gapD', 'gapCells', 'gapsSolved', 'monoD', 'monoCells', 'predWasmCalls', 'predFallbacks', 'solverWasmCalls', 'solverFallbacks']) stats[k] += cs[k];
+    for (const k of ['candidates', 'chainAccepted', 'chainRejected', 'chainCapSkipped', 'middleAnchors', 'gapAnchors', 'gapD', 'gapCells', 'gapsSolved', 'monoD', 'monoCells', 'predWasmCalls', 'predFallbacks', 'solverWasmCalls', 'solverFallbacks', 'planWasmCalls', 'planFallbacks']) stats[k] += cs[k];
     for (const k of ['intern', 'anchors', 'gaps', 'render']) stats.stageMs[k] += cs.stageMs[k];
   }
   return { ms: performance.now() - t0, stats, perCase };
@@ -65,6 +65,6 @@ console.log('work counters (per set, rep 0):');
 console.log(`  adapter : gaps solved=${sA.gapsSolved}, sum of gap D=${sA.gapD}, Myers cell visits=${sA.gapCells}`);
 console.log(`  monolith: D=${sM.monoD}, Myers cell visits=${sM.monoCells}`);
 console.log(`  cell-visit reduction: ${(sM.monoCells / Math.max(1, sA.gapCells)).toFixed(1)}x`);
-console.log(`  port (rep 0): predicate ${sA.predWasmCalls} WASM calls / ${sA.predFallbacks} JS fallbacks; solver ${sA.solverWasmCalls} WASM calls / ${sA.solverFallbacks} JS fallbacks`);
+console.log(`  port (rep 0): predicate ${sA.predWasmCalls} WASM calls / ${sA.predFallbacks} JS fallbacks; solver ${sA.solverWasmCalls} WASM calls / ${sA.solverFallbacks} JS fallbacks; plan ${sA.planWasmCalls} WASM calls / ${sA.planFallbacks} JS fallbacks`);
 console.log(`  D equality (adapter gap D == monolith D, every case, every rep): ${dEqual ? 'YES' : 'NO'}`);
 console.log('context: brick two\u2019s full WASM engine ran this set in 553 ms local median (recipe) — a different implementation language, not the baseline here.');

@@ -18,6 +18,11 @@
 //   anchorsInWindow(a, n, b, m, scratch, out, token) -> i32
 //                                     the exact all-shortest-path anchor
 //                                     predicate over one window (brick five)
+//   planCase(a, n, b, m, scratch, out) -> i32
+//                                     the per-case orchestration plan:
+//                                     prefix/suffix trim, unique-anchor
+//                                     candidates, the LIS chain and the
+//                                     window list (brick six)
 //
 // Memory layout inside the module:
 //   [0, 2097152)      intern table: 131072 slots x 16 bytes
@@ -45,6 +50,21 @@
 //     token is any nonzero i32, distinct across calls sharing one
 //     scratch region; it stamps this call's dominator chains so the
 //     mark tables never need clearing.
+//
+// Brick-six plan contract (caller-owned regions, sized by the
+// caller; the module never allocates):
+//   planCase: scratch holds 7 u32 arrays of S = n + m + 2 entries
+//     each (28 * S bytes): per-id occurrence counts for both
+//     middles, last-seen positions in the new middle, the candidate
+//     pairs (2 entries per candidate), the LIS tails and the LIS
+//     parent links. out receives an 8-u32 header — pre, suf, nM,
+//     mM, mode (0 = whole-middle, 1 = chain), chainLen,
+//     largestWindowCells (saturated at 2^32 - 1), windowCount —
+//     then windowCount records of 6 u32: candidate (i, j) in
+//     middle coordinates (-1, -1 for the whole-middle window),
+//     then the window (wI0, wJ0, wI1, wJ1), the sub-rectangle of
+//     the middle the candidate's predicate validation runs on.
+//     Returns chainLen (0 in whole-middle mode).
 //
 // No compiler, no dependencies: plain JS assembling WASM bytes.
 
@@ -151,9 +171,11 @@ const op = {
 // ---------- function bodies ----------
 // Function indices: 0 fnv1a, 1 memeq, 2 memeqSimd, 3 intern,
 //                   4 scanIntern, 5 commonPrefix,
-//                   6 myersGap, 7 anchorsInWindow, 8 lca (internal).
+//                   6 myersGap, 7 anchorsInWindow, 8 lca (internal),
+//                   9 planCase.
 // Types: A = (i32, i32) -> i32 ; B = (i32, i32, i32) -> i32 ;
-//        C = (i32 x7) -> i32 ; D = (i32, i32, i32, i32) -> i32.
+//        C = (i32 x7) -> i32 ; D = (i32, i32, i32, i32) -> i32 ;
+//        E = (i32 x6) -> i32.
 
 // fnv1a(ptr=0, len=1) -> i32 ; locals: h=2, i=3
 function fnv1aBody() {
@@ -1062,6 +1084,323 @@ function anchorsInWindowBody() {
   return funcBody([[28, I32]], code);
 }
 
+// ---------- brick six: the orchestration plan ----------
+
+// planCase(aOff=0, n=1, bOff=2, m=3, scratchOff=4, outOff=5)
+//   -> chainLen (0 in whole-middle mode).
+// The per-case plan the test-drive adapter used to build in JS,
+// computed exactly as the JS reference computes it: trimIds'
+// prefix/suffix trim over the full id arrays; if the middle fits
+// the predicate cap, one whole-middle window; otherwise the
+// unique-anchor candidates of the middle (ids occurring exactly
+// once on each side, in old order), chained by the same patience
+// LIS the JS adapter runs (binary search with strict <, parent
+// links frozen at process time, reconstruction from the final
+// tails top), and one validation window per chain element — the
+// rectangle between its chain neighbours, exactly solveMiddle's
+// window arithmetic. largestWindowCells is the max over emitted
+// windows of (wN + 1) * (wM + 1), saturated at 2^32 - 1.
+// locals: pre=6, suf=7, nM=8, mM=9, aMid=10, bMid=11, S=12,
+//   sCntA=13, sCntB=14, sPosB=15, sCand=16, sTails=17, sParent=18,
+//   t=19, id=20, candCount=21, x=22, lo=23, hi=24, mid=25, len=26,
+//   chainLen=27, k=28, cix=29, ci=30, cj=31, wI0=32, wJ0=33,
+//   wI1=34, wJ1=35, largest=36, tmp=37, tmp2=38, aux=39, sat=40,
+//   modeChain=41, winCount=42, recOut=43.
+function planCaseBody() {
+  const LD = (base, idx) => [
+    ...op.localGet(base), ...op.localGet(idx),
+    ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.i32Load,
+  ];
+  const ST = (base, idx, val) => [
+    ...op.localGet(base), ...op.localGet(idx),
+    ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.localGet(val), ...op.i32Store,
+  ];
+  const STO = (base, delta, val) => [
+    ...op.localGet(base),
+    ...(delta ? [...op.i32Const(delta), ...op.i32Add] : []),
+    ...op.localGet(val), ...op.i32Store,
+  ];
+  const LDA = (idx) => [
+    ...op.localGet(0), ...op.localGet(idx),
+    ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.i32Load,
+  ];
+  const LDB = (idx) => [
+    ...op.localGet(2), ...op.localGet(idx),
+    ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.i32Load,
+  ];
+  // largest = max(largest, satProd(aL * bL)) with saturation at
+  // 2^32 - 1; aL, bL >= 1. Uses aux=39 (the division bound) and
+  // sat=40 (the candidate product); never touches its inputs.
+  const satMax = (aL, bL) => [
+    ...op.i32Const(-1), ...op.localSet(40),
+    ...op.i32Const(-1), ...op.localGet(bL), ...op.i32DivU, ...op.localSet(39),
+    ...op.localGet(aL), ...op.localGet(39), ...op.i32LeU,
+    ...op.if_,
+      ...op.localGet(aL), ...op.localGet(bL), ...op.i32Mul, ...op.localSet(40),
+    ...op.end,
+    ...op.localGet(40), ...op.localGet(36), ...op.i32GtU,
+    ...op.if_, ...op.localGet(40), ...op.localSet(36), ...op.end,
+  ];
+  // one plan record at recOut from locals ci..wJ1 (30..35)
+  const emitRecord = [
+    ...STO(43, 0, 30), ...STO(43, 4, 31), ...STO(43, 8, 32),
+    ...STO(43, 12, 33), ...STO(43, 16, 34), ...STO(43, 20, 35),
+  ];
+  const code = [
+    // ---- S and the scratch bases (byte offsets)
+    ...op.localGet(1), ...op.localGet(3), ...op.i32Add,
+    ...op.i32Const(2), ...op.i32Add, ...op.localSet(12), // S = n + m + 2
+    ...op.localGet(4), ...op.localSet(13),
+    ...op.localGet(13), ...op.localGet(12), ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.localSet(14),
+    ...op.localGet(14), ...op.localGet(12), ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.localSet(15),
+    ...op.localGet(15), ...op.localGet(12), ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.localSet(16),
+    ...op.localGet(16), ...op.localGet(12), ...op.i32Const(8), ...op.i32Mul, ...op.i32Add, ...op.localSet(17),
+    ...op.localGet(17), ...op.localGet(12), ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.localSet(18),
+    // ---- zero cntA / cntB / posB (S entries each)
+    ...op.i32Const(0), ...op.localSet(19),
+    ...op.i32Const(0), ...op.localSet(37),
+    ...op.block,
+      ...op.loop,
+        ...op.localGet(19), ...op.localGet(12), ...op.i32GeU, ...op.brIf(1),
+        ...ST(13, 19, 37), ...ST(14, 19, 37), ...ST(15, 19, 37),
+        ...op.localGet(19), ...op.i32Const(1), ...op.i32Add, ...op.localSet(19),
+        ...op.br(0),
+      ...op.end,
+    ...op.end,
+    // ---- prefix trim (mirror of trimIds)
+    ...op.i32Const(0), ...op.localSet(6),
+    ...op.block,
+      ...op.loop,
+        ...op.localGet(6), ...op.localGet(1), ...op.i32GeU, ...op.brIf(1),
+        ...op.localGet(6), ...op.localGet(3), ...op.i32GeU, ...op.brIf(1),
+        ...LDA(6), ...LDB(6), ...op.i32Ne, ...op.brIf(1),
+        ...op.localGet(6), ...op.i32Const(1), ...op.i32Add, ...op.localSet(6),
+        ...op.br(0),
+      ...op.end,
+    ...op.end,
+    // ---- suffix trim (mirror of trimIds: never overlaps the prefix)
+    ...op.i32Const(0), ...op.localSet(7),
+    ...op.block,
+      ...op.loop,
+        ...op.localGet(7), ...op.localGet(1), ...op.localGet(6), ...op.i32Sub, ...op.i32GeU, ...op.brIf(1),
+        ...op.localGet(7), ...op.localGet(3), ...op.localGet(6), ...op.i32Sub, ...op.i32GeU, ...op.brIf(1),
+        ...op.localGet(1), ...op.i32Const(1), ...op.i32Sub, ...op.localGet(7), ...op.i32Sub, ...op.localSet(37),
+        ...LDA(37),
+        ...op.localGet(3), ...op.i32Const(1), ...op.i32Sub, ...op.localGet(7), ...op.i32Sub, ...op.localSet(37),
+        ...LDB(37), ...op.i32Ne, ...op.brIf(1),
+        ...op.localGet(7), ...op.i32Const(1), ...op.i32Add, ...op.localSet(7),
+        ...op.br(0),
+      ...op.end,
+    ...op.end,
+    // ---- middle shape
+    ...op.localGet(1), ...op.localGet(6), ...op.i32Sub, ...op.localGet(7), ...op.i32Sub, ...op.localSet(8),
+    ...op.localGet(3), ...op.localGet(6), ...op.i32Sub, ...op.localGet(7), ...op.i32Sub, ...op.localSet(9),
+    ...op.localGet(0), ...op.localGet(6), ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.localSet(10),
+    ...op.localGet(2), ...op.localGet(6), ...op.i32Const(4), ...op.i32Mul, ...op.i32Add, ...op.localSet(11),
+    ...op.i32Const(0), ...op.localSet(36), // largest = 0
+    ...op.localGet(5), ...op.i32Const(32), ...op.i32Add, ...op.localSet(43), // recOut
+    // ---- mode: chain iff (nM + 1) > PRED_CAP / (mM + 1)
+    ...op.localGet(8), ...op.i32Const(1), ...op.i32Add,
+    ...op.i32Const(PRED_CAP), ...op.localGet(9), ...op.i32Const(1), ...op.i32Add, ...op.i32DivU,
+    ...op.i32GtU, ...op.localSet(41),
+    // ================= chain mode =================
+    ...op.localGet(41),
+    ...op.if_,
+      // ---- occurrence counts over the middles
+      ...op.i32Const(0), ...op.localSet(19),
+      ...op.block,
+        ...op.loop,
+          ...op.localGet(19), ...op.localGet(8), ...op.i32GeU, ...op.brIf(1),
+          ...LD(10, 19), ...op.localSet(20),
+          ...LD(13, 20), ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+          ...ST(13, 20, 37),
+          ...op.localGet(19), ...op.i32Const(1), ...op.i32Add, ...op.localSet(19),
+          ...op.br(0),
+        ...op.end,
+      ...op.end,
+      ...op.i32Const(0), ...op.localSet(19),
+      ...op.block,
+        ...op.loop,
+          ...op.localGet(19), ...op.localGet(9), ...op.i32GeU, ...op.brIf(1),
+          ...LD(11, 19), ...op.localSet(20),
+          ...LD(14, 20), ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+          ...ST(14, 20, 37),
+          ...ST(15, 20, 19), // posB[id] = j (last occurrence)
+          ...op.localGet(19), ...op.i32Const(1), ...op.i32Add, ...op.localSet(19),
+          ...op.br(0),
+        ...op.end,
+      ...op.end,
+      // ---- candidates: ids with countA == countB == 1, old order
+      ...op.i32Const(0), ...op.localSet(21),
+      ...op.i32Const(0), ...op.localSet(19),
+      ...op.block,
+        ...op.loop,
+          ...op.localGet(19), ...op.localGet(8), ...op.i32GeU, ...op.brIf(1),
+          ...LD(10, 19), ...op.localSet(20),
+          ...op.block,
+            ...LD(13, 20), ...op.i32Const(1), ...op.i32Ne, ...op.brIf(0),
+            ...LD(14, 20), ...op.i32Const(1), ...op.i32Ne, ...op.brIf(0),
+            ...op.localGet(21), ...op.i32Const(2), ...op.i32Mul, ...op.localSet(37),
+            ...ST(16, 37, 19),
+            ...op.localGet(37), ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+            ...LD(15, 20), ...op.localSet(38),
+            ...ST(16, 37, 38),
+            ...op.localGet(21), ...op.i32Const(1), ...op.i32Add, ...op.localSet(21),
+          ...op.end,
+          ...op.localGet(19), ...op.i32Const(1), ...op.i32Add, ...op.localSet(19),
+          ...op.br(0),
+        ...op.end,
+      ...op.end,
+      // ---- LIS over candidate j's (mirror of lisChain exactly)
+      ...op.i32Const(0), ...op.localSet(26), // len = 0
+      ...op.i32Const(0), ...op.localSet(22), // x = 0
+      ...op.block,
+        ...op.loop,
+          ...op.localGet(22), ...op.localGet(21), ...op.i32GeU, ...op.brIf(1),
+          ...op.i32Const(-1), ...op.localSet(37),
+          ...ST(18, 22, 37), // parent[x] = -1
+          ...op.localGet(22), ...op.i32Const(2), ...op.i32Mul,
+          ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+          ...LD(16, 37), ...op.localSet(31), // cj = candJ(x)
+          ...op.i32Const(0), ...op.localSet(23), // lo = 0
+          ...op.localGet(26), ...op.localSet(24), // hi = len
+          ...op.block,
+            ...op.loop,
+              ...op.localGet(23), ...op.localGet(24), ...op.i32GeU, ...op.brIf(1),
+              ...op.localGet(23), ...op.localGet(24), ...op.i32Add,
+              ...op.i32Const(1), ...op.i32ShrU, ...op.localSet(25), // mid
+              ...LD(17, 25), ...op.localSet(39),
+              ...op.localGet(39), ...op.i32Const(2), ...op.i32Mul,
+              ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+              ...LD(16, 37), ...op.localSet(38), // candJ(tails[mid])
+              ...op.localGet(38), ...op.localGet(31), ...op.i32LtU,
+              ...op.if_,
+                ...op.localGet(25), ...op.i32Const(1), ...op.i32Add, ...op.localSet(23),
+              ...op.end,
+              ...op.localGet(38), ...op.localGet(31), ...op.i32GeU,
+              ...op.if_,
+                ...op.localGet(25), ...op.localSet(24),
+              ...op.end,
+              ...op.br(0),
+            ...op.end,
+          ...op.end,
+          // if lo > 0: parent[x] = tails[lo - 1]
+          ...op.localGet(23), ...op.i32Const(0), ...op.i32GtU,
+          ...op.if_,
+            ...op.localGet(23), ...op.i32Const(1), ...op.i32Sub, ...op.localSet(37),
+            ...LD(17, 37), ...op.localSet(39),
+            ...ST(18, 22, 39),
+          ...op.end,
+          // if lo == len: tails[len++] = x else tails[lo] = x
+          ...op.i32Const(0), ...op.localSet(39),
+          ...op.localGet(23), ...op.localGet(26), ...op.i32Eq,
+          ...op.if_,
+            ...ST(17, 26, 22),
+            ...op.localGet(26), ...op.i32Const(1), ...op.i32Add, ...op.localSet(26),
+            ...op.i32Const(1), ...op.localSet(39),
+          ...op.end,
+          ...op.localGet(39), ...op.i32Eqz,
+          ...op.if_,
+            ...ST(17, 23, 22),
+          ...op.end,
+          ...op.localGet(22), ...op.i32Const(1), ...op.i32Add, ...op.localSet(22),
+          ...op.br(0),
+        ...op.end,
+      ...op.end,
+      ...op.localGet(26), ...op.localSet(27), // chainLen = len
+      // ---- reconstruct the chain into sTails[0..chainLen), forward
+      // order: walk parent links from tails[chainLen - 1], filling
+      // descending slots (only the top tails value is still needed
+      // when the walk starts, and it is read before any store).
+      ...op.localGet(27), ...op.i32Const(0), ...op.i32GtU,
+      ...op.if_,
+        ...op.localGet(27), ...op.i32Const(1), ...op.i32Sub, ...op.localSet(28),
+        ...LD(17, 28), ...op.localSet(29),
+        ...op.block,
+          ...op.loop,
+            ...ST(17, 28, 29),
+            ...op.localGet(28), ...op.i32Eqz, ...op.brIf(1),
+            ...op.localGet(28), ...op.i32Const(1), ...op.i32Sub, ...op.localSet(28),
+            ...LD(18, 29), ...op.localSet(29),
+            ...op.br(0),
+          ...op.end,
+        ...op.end,
+      ...op.end,
+      // ---- emit one record + window per chain element
+      ...op.i32Const(0), ...op.localSet(28), // k = 0
+      ...op.block,
+        ...op.loop,
+          ...op.localGet(28), ...op.localGet(27), ...op.i32GeU, ...op.brIf(1),
+          ...LD(17, 28), ...op.localSet(29),
+          ...op.localGet(29), ...op.i32Const(2), ...op.i32Mul, ...op.localSet(37),
+          ...LD(16, 37), ...op.localSet(30), // ci
+          ...op.localGet(37), ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+          ...LD(16, 37), ...op.localSet(31), // cj
+          // window start: previous chain element's end, or 0
+          ...op.i32Const(0), ...op.localSet(32),
+          ...op.i32Const(0), ...op.localSet(33),
+          ...op.localGet(28), ...op.i32Const(0), ...op.i32GtU,
+          ...op.if_,
+            ...op.localGet(28), ...op.i32Const(1), ...op.i32Sub, ...op.localSet(37),
+            ...LD(17, 37), ...op.localSet(39),
+            ...op.localGet(39), ...op.i32Const(2), ...op.i32Mul, ...op.localSet(37),
+            ...LD(16, 37), ...op.i32Const(1), ...op.i32Add, ...op.localSet(32),
+            ...op.localGet(37), ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+            ...LD(16, 37), ...op.i32Const(1), ...op.i32Add, ...op.localSet(33),
+          ...op.end,
+          // window end: next chain element's start, or the middle's
+          ...op.localGet(8), ...op.localSet(34),
+          ...op.localGet(9), ...op.localSet(35),
+          ...op.localGet(28), ...op.i32Const(1), ...op.i32Add, ...op.localGet(27), ...op.i32LtU,
+          ...op.if_,
+            ...op.localGet(28), ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+            ...LD(17, 37), ...op.localSet(39),
+            ...op.localGet(39), ...op.i32Const(2), ...op.i32Mul, ...op.localSet(37),
+            ...LD(16, 37), ...op.localSet(34),
+            ...op.localGet(37), ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+            ...LD(16, 37), ...op.localSet(35),
+          ...op.end,
+          ...emitRecord,
+          ...op.localGet(34), ...op.localGet(32), ...op.i32Sub,
+          ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+          ...op.localGet(35), ...op.localGet(33), ...op.i32Sub,
+          ...op.i32Const(1), ...op.i32Add, ...op.localSet(38),
+          ...satMax(37, 38),
+          ...op.localGet(43), ...op.i32Const(24), ...op.i32Add, ...op.localSet(43),
+          ...op.localGet(28), ...op.i32Const(1), ...op.i32Add, ...op.localSet(28),
+          ...op.br(0),
+        ...op.end,
+      ...op.end,
+      ...op.localGet(27), ...op.localSet(42), // winCount = chainLen
+    ...op.end,
+    // ================= whole-middle mode =================
+    ...op.localGet(41), ...op.i32Eqz,
+    ...op.if_,
+      ...op.i32Const(0), ...op.localSet(27), // chainLen = 0
+      ...op.i32Const(0), ...op.localSet(42), // winCount = 0
+      ...op.localGet(8), ...op.localGet(9), ...op.i32Or, ...op.i32Const(0), ...op.i32Ne,
+      ...op.if_,
+        ...op.i32Const(1), ...op.localSet(42),
+        ...op.i32Const(-1), ...op.localSet(30),
+        ...op.i32Const(-1), ...op.localSet(31),
+        ...op.i32Const(0), ...op.localSet(32),
+        ...op.i32Const(0), ...op.localSet(33),
+        ...op.localGet(8), ...op.localSet(34),
+        ...op.localGet(9), ...op.localSet(35),
+        ...emitRecord,
+        ...op.localGet(8), ...op.i32Const(1), ...op.i32Add, ...op.localSet(37),
+        ...op.localGet(9), ...op.i32Const(1), ...op.i32Add, ...op.localSet(38),
+        ...satMax(37, 38),
+      ...op.end,
+    ...op.end,
+    // ---- header
+    ...STO(5, 0, 6), ...STO(5, 4, 7), ...STO(5, 8, 8), ...STO(5, 12, 9),
+    ...STO(5, 16, 41), ...STO(5, 20, 27), ...STO(5, 24, 36), ...STO(5, 28, 42),
+    ...op.localGet(27),
+  ];
+  return funcBody([[38, I32]], code);
+}
+
 // ---------- module assembly ----------
 
 function build() {
@@ -1070,9 +1409,10 @@ function build() {
     [FUNC, 0x03, I32, I32, I32, 0x01, I32],  // B: (i32, i32, i32) -> i32
     [FUNC, 0x07, I32, I32, I32, I32, I32, I32, I32, 0x01, I32], // C: (i32 x7) -> i32
     [FUNC, 0x04, I32, I32, I32, I32, 0x01, I32],                // D: (i32 x4) -> i32
+    [FUNC, 0x06, I32, I32, I32, I32, I32, I32, 0x01, I32],      // E: (i32 x6) -> i32
   ]));
-  // fnv:A memeq:B simd:B intern:A scan:B prefix:B gap:C anchors:C lca:D
-  const funcSec = section(3, vec([[0], [1], [1], [0], [1], [1], [2], [2], [3]]));
+  // fnv:A memeq:B simd:B intern:A scan:B prefix:B gap:C anchors:C lca:D plan:E
+  const funcSec = section(3, vec([[0], [1], [1], [0], [1], [1], [2], [2], [3], [4]]));
   const memSec = section(5, vec([[0x00, ...uleb(128)]])); // memory, min 128 pages (8 MiB), growable
   const exportSec = section(7, vec([
     [...name('mem'), 0x02, 0x00],
@@ -1084,11 +1424,13 @@ function build() {
     [...name('commonPrefix'), 0x00, 0x05],
     [...name('myersGap'), 0x00, 0x06],
     [...name('anchorsInWindow'), 0x00, 0x07],
+    [...name('planCase'), 0x00, 0x09],
   ]));
   const codeSec = section(10, vec([
     [...fnv1aBody()], [...memeqBody()], [...memeqSimdBody()], [...internBody()],
     [...scanInternBody()], [...commonPrefixBody()],
     [...myersGapBody()], [...anchorsInWindowBody()], [...lcaBody()],
+    [...planCaseBody()],
   ]));
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -1111,4 +1453,9 @@ module.exports = {
   PRED_CAP,
   PRED_SCRATCH_PER_CELL: 28,
   TRACE_CAP_ENTRIES: 2097152,
+  // planCase scratch: 7 u32 arrays of (n + m + 2) entries = 28
+  // bytes per unit of (n + m + 2); plan out: header + records.
+  PLAN_SCRATCH_PER_PAIR: 28,
+  PLAN_HEADER_U32: 8,
+  PLAN_RECORD_U32: 6,
 };

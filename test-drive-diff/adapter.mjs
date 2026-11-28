@@ -21,6 +21,21 @@
 // so the ported stages read the same layout on every route. Ids only
 // need within-case consistency; the adapter downstream of interning
 // is identical on every route.
+//
+// Brick six wiring: the module instance is PERSISTENT — built once
+// per process, its memory grown only to the high-water mark across
+// cases (the brick-five scratch regression was per-case growth of
+// ~45 MB of freshly zeroed pages; the pages are now zeroed once,
+// ever). Two consequences are handled explicitly:
+//   - the intern table + counter are reset per case (a 2 MiB fill),
+//     so ids stay case-local exactly as with a fresh instance;
+//   - the predicate's token stamps live in shared scratch now, so
+//     tokens come from a process-monotonic counter — a per-case
+//     token restart could collide with a previous case's marks.
+// The per-case plan (trim, unique-anchor candidates, LIS chain,
+// window list) is computed in WASM by planCase; planJs below is the
+// JS reference implementation and the switchable fallback path,
+// exactly as lib.mjs's JS predicate/solver served brick five.
 
 import { createRequire } from 'node:module';
 import { tokenize, myersRuns, acceptedAnchors, renderPatch, appendRun, KEEP } from './lib.mjs';
@@ -28,11 +43,33 @@ import { tokenize, myersRuns, acceptedAnchors, renderPatch, appendRun, KEEP } fr
 const require = createRequire(import.meta.url);
 const {
   build,
+  COUNT_ADDR,
   DATA_OFF,
   PRED_CAP,
   PRED_SCRATCH_PER_CELL,
   TRACE_CAP_ENTRIES,
+  PLAN_SCRATCH_PER_PAIR,
+  PLAN_HEADER_U32,
+  PLAN_RECORD_U32,
 } = require('../wasm-gen.js');
+
+/** The one persistent module instance for this process. */
+let SHARED = null;
+function sharedInstance() {
+  if (SHARED === null) {
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(build()), {});
+    SHARED = { ex: inst.exports, mem: inst.exports.mem };
+  }
+  return SHARED;
+}
+
+/** Process-monotonic predicate token source (see header note). */
+let nextPredToken = 1;
+function takePredToken() {
+  const t = nextPredToken;
+  nextPredToken = nextPredToken >= 0x7ffffffe ? 1 : nextPredToken + 1;
+  return t;
+}
 
 /** Distinct-line guard for the widened table: the chassis harness
  *  proves 100,000 distinct lines (76% of 131,072 slots) correct
@@ -72,15 +109,13 @@ function internJS(aLines, bLines) {
  * adapter builds is a subarray of one of them).
  */
 function makePort(ex, mem, L) {
-  let token = 1;
   const u32 = () => new Uint32Array(mem.buffer);
   function pred(Aw, Bw, stats) {
     const t = performance.now();
     const cnt = ex.anchorsInWindow(
       L.aIdsOff + Aw.byteOffset, Aw.length,
       L.bIdsOff + Bw.byteOffset, Bw.length,
-      L.scratchOff, L.predOutOff, token);
-    token = token >= 0x7ffffffe ? 1 : token + 1;
+      L.scratchOff, L.predOutOff, takePredToken());
     let out;
     if (cnt < 0) {
       stats.predFallbacks++;
@@ -120,25 +155,33 @@ export function internCase(oldText, newText) {
   const enc = new TextEncoder();
   const oldBytes = enc.encode(oldText);
   const newBytes = enc.encode(newText);
-  const inst = new WebAssembly.Instance(new WebAssembly.Module(build()), {});
-  const ex = inst.exports;
-  const mem = ex.mem;
+  const { ex, mem } = sharedInstance();
   const align4 = (v) => (v + 3) & ~3;
   const oldOff = DATA_OFF;
   const oldIdsOff = align4(oldOff + oldBytes.length);
   const newOff = align4(oldIdsOff + 4 * aLines.length);
   const newIdsOff = align4(newOff + newBytes.length);
-  // Scratch is sized to the largest window this case can predicate:
-  // a sub-rectangle of the (untrimmed) id grid, capped at PRED_CAP.
-  const scratchCells = Math.min((aLines.length + 1) * (bLines.length + 1), PREDICATE_CAP);
-  const scratchOff = align4(newIdsOff + 4 * bLines.length);
-  const predOutOff = scratchOff + PRED_SCRATCH_PER_CELL * scratchCells;
-  const traceOff = predOutOff + 8 * scratchCells;
+  // Brick six layout: after the ids come the plan regions, then the
+  // predicate scratch and predicate out at their FIXED cap sizes,
+  // the solver trace at its fixed cap, and the solver out (the only
+  // case-sized region left). Memory grows only to the process
+  // high-water mark; on every later case this is a no-op.
+  const planScratchOff = align4(newIdsOff + 4 * bLines.length);
+  const planOutOff = planScratchOff + PLAN_SCRATCH_PER_PAIR * (aLines.length + bLines.length + 2);
+  const scratchOff = align4(planOutOff + 4 * (PLAN_HEADER_U32 + PLAN_RECORD_U32 * (Math.min(aLines.length, bLines.length) + 1)));
+  const predOutOff = scratchOff + PRED_SCRATCH_PER_CELL * PREDICATE_CAP;
+  const traceOff = predOutOff + 8 * PREDICATE_CAP;
   const solverOutOff = traceOff + 4 * TRACE_CAP_ENTRIES;
   const end = solverOutOff + 8 + 8 * (2 * (aLines.length + bLines.length) + 1);
   if (end > mem.buffer.byteLength) {
     mem.grow(Math.ceil((end - mem.buffer.byteLength) / 65536));
   }
+  // Reset the intern table + counter for this case: ids must be
+  // case-local, exactly as they were with a fresh instance per case.
+  // (The scratch / trace / out regions need no clearing: every stage
+  // fully writes what it later reads, and the predicate's marks are
+  // token-stamped — see anchorsInWindow's contract.)
+  new Uint8Array(mem.buffer).fill(0, 0, COUNT_ADDR + 4);
   const readIds = (off, count) =>
     new Uint32Array(new Uint8Array(mem.buffer, off, 4 * count).slice().buffer);
   let aIds;
@@ -179,7 +222,26 @@ export function internCase(oldText, newText) {
     aIdsOff: oldIdsOff, bIdsOff: newIdsOff,
     scratchOff, predOutOff, traceOff, solverOutOff,
   });
-  return { aLines, bLines, aIds, bIds, route, distinct, port };
+  // The WASM plan for this case (brick six): planCase over the id
+  // arrays in memory, parsed into the same shape planJs returns.
+  // Returns null only if the module refuses (it has no refusal
+  // path under the caller-sized scratch contract; the branch is
+  // the counted-fallback symmetry with the other ports).
+  const doPlan = () => {
+    const cnt = ex.planCase(oldIdsOff, aLines.length, newIdsOff, bLines.length, planScratchOff, planOutOff);
+    if (cnt < 0) return null;
+    const arr = new Uint32Array(mem.buffer);
+    const base = planOutOff >> 2;
+    const [pre, suf, nM, mM, mode, chainLen, largest, windowCount] =
+      arr.slice(base, base + PLAN_HEADER_U32);
+    const records = [];
+    for (let k = 0; k < windowCount; k++) {
+      const r = base + PLAN_HEADER_U32 + PLAN_RECORD_U32 * k;
+      records.push([arr[r] | 0, arr[r + 1] | 0, arr[r + 2], arr[r + 3], arr[r + 4], arr[r + 5]]);
+    }
+    return { pre, suf, nM, mM, mode, chainLen, largest, records };
+  };
+  return { aLines, bLines, aIds, bIds, route, distinct, port, doPlan };
 }
 
 export function newStats() {
@@ -189,6 +251,7 @@ export function newStats() {
     gapD: 0, gapCells: 0, gapsSolved: 0,
     monoD: 0, monoCells: 0,
     predWasmCalls: 0, predFallbacks: 0, solverWasmCalls: 0, solverFallbacks: 0,
+    planWasmCalls: 0, planFallbacks: 0,
     stageMs: { intern: 0, anchors: 0, gaps: 0, render: 0 },
   };
 }
@@ -232,20 +295,67 @@ function lisChain(cand) {
 }
 
 /**
+ * The JS reference plan (brick six): the same plan planCase
+ * computes, in the same shape — { pre, suf, nM, mM, mode, chainLen,
+ * largest, records } where records are [candI, candJ, wI0, wJ0,
+ * wI1, wJ1] in middle coordinates (candI = candJ = -1 for the
+ * whole-middle window) and largest is the max window cell count
+ * (wN + 1) * (wM + 1), saturated at 2^32 - 1. This is the
+ * orchestration's reference implementation: solveMiddle consumes
+ * either plan source interchangeably, and planagreement.mjs gates
+ * the two against each other on the whole corpus.
+ */
+export function planJs(aIds, bIds) {
+  const { pre, suf, A, B } = trimIds(aIds, bIds);
+  const nM = A.length;
+  const mM = B.length;
+  const sat = (a, b) => {
+    const p = a * b;
+    return p > 0xffffffff ? 0xffffffff : p;
+  };
+  if ((nM + 1) * (mM + 1) <= PREDICATE_CAP) {
+    if (nM === 0 && mM === 0) {
+      return { pre, suf, nM, mM, mode: 0, chainLen: 0, largest: 0, records: [] };
+    }
+    return {
+      pre, suf, nM, mM, mode: 0, chainLen: 0,
+      largest: sat(nM + 1, mM + 1),
+      records: [[-1, -1, 0, 0, nM, mM]],
+    };
+  }
+  const chain = lisChain(uniqueCandidates(A, B));
+  const records = chain.map((c, k) => [
+    c.i, c.j,
+    k > 0 ? chain[k - 1].i + 1 : 0,
+    k > 0 ? chain[k - 1].j + 1 : 0,
+    k + 1 < chain.length ? chain[k + 1].i : nM,
+    k + 1 < chain.length ? chain[k + 1].j : mM,
+  ]);
+  let largest = 0;
+  for (const r of records) {
+    largest = Math.max(largest, sat(r[4] - r[2] + 1, r[5] - r[3] + 1));
+  }
+  return { pre, suf, nM, mM, mode: 1, chainLen: chain.length, largest, records };
+}
+
+/**
  * The edit runs of the middle (id arrays A, B after prefix/suffix
- * trim), by decomposition:
- *  - middle under the predicate cap: every split point is an exact-
- *    predicate anchor of the whole middle;
- *  - larger middle: unique-id candidates, LIS-chained, each accepted
- *    only if the exact predicate confirms it on the window between
- *    its chain neighbours (over-cap window -> not accepted);
+ * trim), by decomposition, driven by the brick-six plan (WASM
+ * planCase, or the JS reference planJs — identical by gate):
+ *  - plan mode whole-middle (middle under the predicate cap):
+ *    every split point is an exact-predicate anchor of the whole
+ *    middle;
+ *  - plan mode chain: the plan's LIS-chained unique-id candidates,
+ *    each accepted only if the exact predicate confirms it on the
+ *    plan's window between its chain neighbours (over-cap window
+ *    -> not accepted);
  *  - gaps between accepted anchors are refined with the predicate
  *    again (under cap) and the leaves are solved with stored-trace
  *    Myers.
  * Predicate and solver calls go through the WASM port; the JS
  * implementations are the fallback (counted, never silent).
  */
-export function solveMiddle(A, B, stats, port) {
+export function solveMiddle(A, B, stats, port, plan) {
   const n = A.length;
   const m = B.length;
   const runs = [];
@@ -277,28 +387,22 @@ export function solveMiddle(A, B, stats, port) {
 
   let anchors = [];
   let wholeMiddlePredicated = false;
-  if ((n + 1) * (m + 1) <= PREDICATE_CAP) {
+  if (plan.mode === 0) {
     anchors = pred(A, B);
     stats.middleAnchors += anchors.length;
     wholeMiddlePredicated = true;
   } else {
-    const chain = lisChain(uniqueCandidates(A, B));
-    stats.candidates += chain.length;
-    for (let k = 0; k < chain.length; k++) {
-      const c = chain[k];
-      const pI = k > 0 ? chain[k - 1].i + 1 : 0;
-      const pJ = k > 0 ? chain[k - 1].j + 1 : 0;
-      const nI = k + 1 < chain.length ? chain[k + 1].i : n;
-      const nJ = k + 1 < chain.length ? chain[k + 1].j : m;
-      const Aw = A.subarray(pI, nI);
-      const Bw = B.subarray(pJ, nJ);
+    stats.candidates += plan.chainLen;
+    for (const [ci, cj, wI0, wJ0, wI1, wJ1] of plan.records) {
+      const Aw = A.subarray(wI0, wI1);
+      const Bw = B.subarray(wJ0, wJ1);
       if ((Aw.length + 1) * (Bw.length + 1) > PREDICATE_CAP) {
         stats.chainCapSkipped++;
         continue;
       }
       const acc = pred(Aw, Bw);
-      if (acc.some(([ai, aj]) => pI + ai === c.i && pJ + aj === c.j)) {
-        anchors.push([c.i, c.j]);
+      if (acc.some(([ai, aj]) => wI0 + ai === ci && wJ0 + aj === cj)) {
+        anchors.push([ci, cj]);
         stats.chainAccepted++;
       } else {
         stats.chainRejected++;
@@ -351,16 +455,32 @@ function trimIds(aIds, bIds) {
   return { pre, suf, A: aIds.subarray(pre, n - suf), B: bIds.subarray(pre, m - suf) };
 }
 
-/** The converged adapter: input {old, new} -> the patch string. */
-export function diffAdapter(input, stats = newStats()) {
+/** The converged adapter: input {old, new} -> the patch string.
+ *  opts.plan selects the orchestration plan source: 'wasm'
+ *  (default, planCase) or 'js' (the planJs reference). The two are
+ *  gated identical by planagreement.mjs. */
+export function diffAdapter(input, stats = newStats(), opts = {}) {
   const t0 = performance.now();
-  const { aLines, bLines, aIds, bIds, port } = internCase(input.old, input.new);
+  const { aLines, bLines, aIds, bIds, port, doPlan } = internCase(input.old, input.new);
   stats.stageMs.intern += performance.now() - t0;
-  const { pre, suf, A, B } = trimIds(aIds, bIds);
+  let plan;
+  if (opts.plan === 'js') {
+    plan = planJs(aIds, bIds);
+  } else {
+    plan = doPlan();
+    if (plan === null) {
+      stats.planFallbacks++;
+      plan = planJs(aIds, bIds);
+    } else {
+      stats.planWasmCalls++;
+    }
+  }
+  const A = aIds.subarray(plan.pre, aIds.length - plan.suf);
+  const B = bIds.subarray(plan.pre, bIds.length - plan.suf);
   const runs = [];
-  if (pre > 0) appendRun(runs, KEEP, pre);
-  for (const r of solveMiddle(A, B, stats, port)) appendRun(runs, r.kind, r.count);
-  if (suf > 0) appendRun(runs, KEEP, suf);
+  if (plan.pre > 0) appendRun(runs, KEEP, plan.pre);
+  for (const r of solveMiddle(A, B, stats, port, plan)) appendRun(runs, r.kind, r.count);
+  if (plan.suf > 0) appendRun(runs, KEEP, plan.suf);
   const t1 = performance.now();
   const out = renderPatch(aLines, bLines, runs);
   stats.stageMs.render += performance.now() - t1;
