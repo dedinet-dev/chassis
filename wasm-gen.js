@@ -102,6 +102,7 @@ function sleb(n) {
 // ---------- structural helpers ----------
 
 const I32 = 0x7f;
+const V128 = 0x7b;
 const FUNC = 0x60;
 
 function vec(items) {
@@ -137,6 +138,7 @@ const op = {
   drop: [0x1a],
   localGet: (i) => [0x20, ...uleb(i)],
   localSet: (i) => [0x21, ...uleb(i)],
+  localTee: (i) => [0x22, ...uleb(i)],
   i32Load: [0x28, 0x00, 0x00],
   i64Load: [0x29, 0x00, 0x00],
   i32Load8u: [0x2d, 0x00, 0x00],
@@ -154,6 +156,7 @@ const op = {
   i32GeU: [0x4f],
   i64Ne: [0x52],
   i32Const: (n) => [0x41, ...sleb(n)],
+  i32Ctz: [0x68],
   i32Add: [0x6a],
   i32Sub: [0x6b],
   i32Mul: [0x6c],
@@ -164,8 +167,10 @@ const op = {
   i32ShrU: [0x76],
   // SIMD128 (prefix 0xfd, then uleb opcode)
   v128Load: [0xfd, 0x00, 0x00, 0x00],
+  i8x16Splat: [0xfd, 0x0f],
   i8x16Eq: [0xfd, 0x23],
   i8x16AllTrue: [0xfd, 0x63],
+  i8x16Bitmask: [0xfd, 0x64],
 };
 
 // ---------- function bodies ----------
@@ -314,57 +319,91 @@ function internBody() {
 }
 
 // scanIntern(bufOff=0, bufLen=1, idsOff=2) -> i32 ;
-// locals: pos=3, start=4, count=5, end=6, id=7.
-// One pass over the buffer, entirely inside WASM: each time a '\n'
-// (0x0A, the only separator; '\r' is content) is seen, the line
-// [start, pos+1) — newline included in its identity — is interned
-// via intern (fn 3) and its id stored at idsOff + 4*count. A trailing
-// run with no '\n' is a final line; a buffer ending in '\n' yields
-// no extra line after it, and an empty buffer yields none.
+// locals: pos=3, start=4, out=5, end=6, simdEnd=7, mask=8, next=9, nl=10(v128).
+// One pass over the buffer, entirely inside WASM: 16-byte SIMD128
+// blocks test against splatted 0x0A ('\n', the only separator; '\r' is
+// content) via i8x16.eq + i8x16.bitmask, stepping 16 bytes when the
+// mask is zero and walking only the hit lanes via i32.ctz + mask&=mask-1
+// inside blocks containing a newline, followed by a scalar byte walk
+// over the <16-byte tail. Each line [start, next) — newline included in
+// its identity — is interned via intern (fn 3) and its id written at
+// out (= idsOff + 4*count). A trailing run with no '\n' is a final
+// line; a buffer ending in '\n' yields no extra line after it, and an
+// empty buffer yields none.
 // Capacity contract: ids come from the shared intern table, so the
 // number of DISTINCT lines across every call on one instance must
 // stay below the 131072-slot table (the harness proves 100,000
 // distinct lines — 76% load — correct against a JS Map reference;
 // keep uniques at or under that for comfortable probe chains).
 function scanInternBody() {
-  // idsOff + 4*count := id (local 7) ; count++
-  const storeId = [
-    ...op.localGet(2), ...op.localGet(5), ...op.i32Const(4), ...op.i32Mul, ...op.i32Add,
-    ...op.localGet(7), ...op.i32Store,
-    ...op.localGet(5), ...op.i32Const(1), ...op.i32Add, ...op.localSet(5),
+  // *out := intern(start, endExpr - start) ; out += 4
+  const emitLine = (endExpr) => [
+    ...op.localGet(5),
+    ...op.localGet(4),
+    ...endExpr, ...op.localGet(4), ...op.i32Sub,
+    ...op.call(3),
+    ...op.i32Store,
+    ...op.localGet(5), ...op.i32Const(4), ...op.i32Add, ...op.localSet(5),
   ];
   const code = [
     ...op.localGet(0), ...op.localGet(1), ...op.i32Add, ...op.localSet(6), // end
     ...op.localGet(0), ...op.localSet(3),                                  // pos = bufOff
     ...op.localGet(0), ...op.localSet(4),                                  // start = bufOff
-    ...op.i32Const(0), ...op.localSet(5),                                  // count = 0
+    ...op.localGet(2), ...op.localSet(5),                                  // out = idsOff
+    // v128 hunt: 16-byte blocks while pos <= end - 16
+    ...op.localGet(1), ...op.i32Const(16), ...op.i32GeU,
+    ...op.if_,
+      ...op.localGet(6), ...op.i32Const(16), ...op.i32Sub, ...op.localSet(7), // simdEnd
+      ...op.i32Const(0x0a), ...op.i8x16Splat, ...op.localSet(10),             // nl = splat('\n')
+      ...op.block,
+        ...op.loop,
+          ...op.block,
+            ...op.loop,
+              ...op.localGet(3), ...op.localGet(7), ...op.i32GtU, ...op.brIf(3),
+              ...op.localGet(3), ...op.v128Load, ...op.localGet(10),
+              ...op.i8x16Eq, ...op.i8x16Bitmask, ...op.localTee(8), ...op.brIf(1),
+              ...op.localGet(3), ...op.i32Const(16), ...op.i32Add, ...op.localSet(3),
+              ...op.br(0),
+            ...op.end,
+          ...op.end,
+          // hit block: drain each '\n' lane in order via ctz
+          ...op.loop,
+            ...emitLine([
+              ...op.localGet(3), ...op.localGet(8), ...op.i32Ctz, ...op.i32Add,
+              ...op.i32Const(1), ...op.i32Add, ...op.localTee(9),
+            ]),
+            ...op.localGet(9), ...op.localSet(4), // start = next
+            ...op.localGet(8), ...op.localGet(8), ...op.i32Const(1), ...op.i32Sub,
+            ...op.i32And, ...op.localTee(8), ...op.brIf(0),
+          ...op.end,
+          ...op.localGet(3), ...op.i32Const(16), ...op.i32Add, ...op.localSet(3),
+          ...op.br(0),
+        ...op.end,
+      ...op.end,
+    ...op.end,
+    // scalar byte tail (< 16 bytes remaining)
     ...op.block,
       ...op.loop,
         ...op.localGet(3), ...op.localGet(6), ...op.i32GeU, ...op.brIf(1),
         ...op.localGet(3), ...op.i32Load8u, ...op.i32Const(0x0a), ...op.i32Eq,
         ...op.if_,
-          // id = intern(start, pos + 1 - start)
-          ...op.localGet(4),
-          ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localGet(4), ...op.i32Sub,
-          ...op.call(3), ...op.localSet(7),
-          ...storeId,
-          ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localSet(4), // start = pos+1
+          ...emitLine([
+            ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localTee(9),
+          ]),
+          ...op.localGet(9), ...op.localSet(4), // start = pos + 1
         ...op.end,
-        ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localSet(3),   // pos++
+        ...op.localGet(3), ...op.i32Const(1), ...op.i32Add, ...op.localSet(3), // pos++
         ...op.br(0),
       ...op.end,
     ...op.end,
     // trailing line without '\n', if any
     ...op.localGet(4), ...op.localGet(6), ...op.i32LtU,
     ...op.if_,
-      ...op.localGet(4),
-      ...op.localGet(6), ...op.localGet(4), ...op.i32Sub,
-      ...op.call(3), ...op.localSet(7),
-      ...storeId,
+      ...emitLine([...op.localGet(6)]),
     ...op.end,
-    ...op.localGet(5),
+    ...op.localGet(5), ...op.localGet(2), ...op.i32Sub, ...op.i32Const(2), ...op.i32ShrU,
   ];
-  return funcBody([[5, I32]], code);
+  return funcBody([[7, I32], [1, V128]], code);
 }
 
 // commonPrefix(aOff=0, bOff=1, maxLen=2) -> i32 ; local i=3.
