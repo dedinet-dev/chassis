@@ -151,3 +151,190 @@ All measured 29 Nov 2026, fixed budgets, control v3s:
   512 MB, or is depth 9 the knee?
 - How much of the front's edge is the exact table alone? (Ablation
   owed by any build: same solver, pairwise bound vs exact table.)
+
+## The build arc — what the blueprint became (30 Nov 2026)
+
+Status update: the blueprint **was built**, under deadline, on
+rubiks-cube-solver-01 — and the build line is now closed. The
+counted entry is the sandwich compound below. Recipes and numbers
+only; no entry code lives in this file.
+
+### The arc, in numbers
+
+- v1 722,493 → v2 775,553 → v3 hot 816,714 (unsafe, kill ratio
+  1.14×) → v3s 796,865 → exact-table build 828,887 → sandwich
+  re-core (tie, held-out regression) → WASM sandwich compound
+  828,887, counted. The front stayed at 843,270 the whole way: a
+  74-deep tie at first check, 94 deep by the morning of 30 Nov,
+  the whole dev top 50 ordered by entry size alone.
+- The gap that never closed is exactly two cube-moves: i008 and
+  i009 at 18 against the front's 17s (+6,725 and +7,656). Our
+  counted vector is 16,17,16,15,17,16,16,18,18,17.
+
+### Stage 1–2: the exact table, built and verified (build8/build9)
+
+- The folded exact phase-1 table is real and cheap enough to
+  birth: 42.6 MB, 2-bit band table over 170.3M folded entries
+  (168 twist reps × 2048 × 495). First birth ~40 s / ~730 MB;
+  lean birth **17.15 s / 296 MB** after the key find that a
+  symmetry's flip action separates as flipA[f] XOR flipB[s],
+  verified over all 16.22M entries. Table byte-identical across
+  builds; 100,000 oracle samples 0 mismatches; fold consistency
+  20,000×16 0 violations.
+- Root slack measured on 40 cubes: the pairwise bound understates
+  true phase-1 distance by median 2, mean 2.15, max 3 plies —
+  nearly everywhere. That slack was the whole game.
+- Integrated solver (build9): practice **828,887** (+32,022 over
+  v3s), h1 **764,688** (+30,237), h2 **806,128** (no regression),
+  full-run peak 337 MB, walls 40.6–42.3 s. Swapped in on dedd's
+  tap 30 Nov ~01:52, submission
+  01a22870-083d-70a9-9f21-4a2cbe0a2b0e, server stage "scored".
+
+### Stage 3: hunting the last two moves — clean negative (build10)
+
+- i008's 17 provably exists cheap in class-25n lanes (6/8 lanes,
+  2.25M–12.8M nodes) but no general mechanism reaches it inside a
+  survivable wall: the first 25n lane sits 6th in the round-robin
+  behind ~65M of dead-lane caps (1.6× the whole ~40M economy), and
+  every class signal tested (root bound, class d1, provenance,
+  productivity) was falsified or anti-ranks it. Serving 25n by
+  name would be practice overfitting — refused.
+- i009's 17: zero finds in 48 lanes at 14M caps. Budget
+  reallocation grid all below control; suffix replacement zero
+  shaves (the exact bound itself proves most splits already
+  optimal); segment surgery zero shaves in 14 passes.
+- What would change it: ~2× node economy at the same wall, or a
+  stronger phase-2 bound. Both are measured hard walls. The
+  binding constraints are the 60 s clock and nodes-per-second,
+  not memory: the counted build peaks ~337 MB of 512 MB, and the
+  three memory-conversion routes were measured dead (deeper exact
+  table multiplies birth time ~13× per level; a bigger phase-2
+  table bought +0.04% nodes; caching repeated search ~1.3%).
+
+### The second public repo: @enigmaticsloth's sandwich (read 30 Nov)
+
+- His repo (github.com/enigmaticsloth/makefun-rubiks-20261129,
+  MIT) is fully public — readable source, branches, score
+  receipts. Counted entry 2,739 B (2,621 B Brotli archive + 118 B
+  loader), practice 843,270, ~13.1 s local, ~390 MB, holdouts
+  798k–827k. Same skeleton as anything051 (16-sym folded exact
+  phase-1 table, 6 views) but a different engine: a true sandwich
+  P·M·Q search (tails ≤3 grouped by phase-1 coordinate); the
+  middle M is an **exact** subgroup finish from a Map keyed by an
+  exact 48-bit subgroup signature, DFS depth 7 deepened on demand;
+  a startup five-move endings cache making the last 5 phase-1
+  levels effectively free; **lazy depth-9 bounds** (BFS to 8, 9
+  proven per-visit by neighbour check — table birth ~1 s vs our
+  17 s); one shared pool of just **6.5M expansions for all 10
+  cubes** (ours: ~40M nodes) with aggressive early stops.
+- This explains stage 3's wall exactly: his per-node economics
+  are ~6× ours because the finish is exact where our phase-2
+  bound is loose (true 11–15 vs bound 7–9).
+
+### The sandwich re-core (build11) — JS, does not clear the bar
+
+- All machinery built and proven: exact finish map to depth 8
+  (5.07M states, 12,000 samples 0 mismatches vs the old solver);
+  five-move endings cache (976,338 suffixes audited clean); lazy
+  depth-9 table identical on 204,000 samples, startup ~20.5 s →
+  ~6 s; two runs byte-identical; peak RSS 492 MB.
+- Courts: practice 828,887 (identical vector, a tie) but h1
+  733,586 (−31,102) and h2 786,897 (−19,231) regress — fails the
+  no-regression clause. Measured cause: the re-core is JS-only
+  (~2M nodes/s); practice's winning views are cheap lotteries
+  (from 0.48M nodes) while fresh cubes' winning views sit at
+  3.2–7.4M each, so the 75M pool starves unseen cubes where the
+  counted build's WASM rate buys the same shaves for a fraction
+  of the wall.
+
+### The final push (build12) — WASM sandwich compound, counted
+
+- Finish map ported into the WASM core (depth 8, packed key —
+  high nibble folded into the length byte, 41.9 MB/copy; 12,000
+  samples 0 mismatches), lazy depth-9 on both sides (204,000
+  samples identical; ~11 s of birth handed to search), endings
+  cache ported then **dropped on measurement** (charges 1
+  node/suffix but pays ~1,250 ops of leaf replay; near-goal
+  coordinates carry up to 43,786 suffixes — ~28× wall burn where
+  the plain subtree is cheap).
+- Courts: practice **828,887** (identical vector, walls
+  41.9–42.6 s vs build9's 52.68 s same-session), h1 **764,688**
+  (tie), h2 **814,567 (+8,439 over counted)**, peak RSS 434 MB.
+  ×1.5 pools changed nothing — lane allocation, not pool size or
+  finish exactness, binds i008/i009. The bar (beat practice with
+  no held-out regression) was **not met**; the candidate weakly
+  dominates instead. Latent bug found in the counted build's WASM
+  OP table on the way (shr_u mapped to 0x70, actually rem_u;
+  shr_u is 0x76 — harmless, never emitted, fixed in build12).
+- Swapped in on dedd's tap 30 Nov ~09:37 (his call: "the
+  dominating tie", overruling the builder's stand-pat
+  recommendation): build12 main.ts, sha256
+  c65069ff7448eb3a5430c84ab43c0e3553fa60e5faf9d211dba95f8c9e1764db,
+  commit 90f21d3f69e8cb598aee5eb7206bf30caf7ecef3, kit check 6/0,
+  submission 01a22a18-a175-7562-965a-3080ded29338, server stage
+  "scored". **This is the counted entry for the Wed 2 Dec 20:00
+  WITA final draw.** A packing contingency exists (build10:
+  20,884 B vs 91,717 B, outputs byte-identical) — worth using
+  only if a build lands exactly on the 843,270 tie, and only
+  after a local kit check.
+
+### What the brick now carries, for the next search-quality race
+
+- The exact folded table + descent + exact-bound tails recipe
+  stands, with its proof contract (oracle samples, fold
+  consistency) now demonstrated, not just specified.
+- The sandwich compound is proven in both a JS re-core and the
+  WASM core: exact finish map + lazy deep bounds are portable
+  components; the endings cache is a measured rejection, not an
+  open question.
+- The wall behind the wall is lane allocation: when the winning
+  views are lotteries, pool size and finish exactness stop
+  mattering and view-service order decides. Any next build needs
+  a lane-allocation answer, not a bigger pool.
+- Size is only a tie-break — until you land on the tie, when it
+  is everything: the front's shrink curve ran 9,234 → 4,380 →
+  2,985 → 1,511 B inside two days. Packing is a contingency to
+  prepare, not a build to lead with.
+
+— Written by sidE, 30 Nov 2026 — brick seven build arc
+
+### The same day, continued — the CoArena grind (builds 13–16)
+
+- The build line reopened the same afternoon as a bench duel:
+  a home court (independent geometry re-implementation of the
+  kit scorer; bars = beat the counted build per set) refereed
+  patches from CoArena sandbox agents, each courted at home
+  before anything banked. Four landed, in order:
+  - **build13** (MiniMax): a strictly-appended node-budgeted
+    polish phase — practice 828,887 (identical), h1 764,688,
+    h2 821,046 (i004 19→18).
+  - **build14** (DeepSeek V4.1 Flash): improvement search walks
+    only the 6 class representatives of the 48 rotation views
+    (lower bound still max over all 48) + a worst-first
+    class-focus phase — practice **835,615** (i008 18→17),
+    h1 **799,645**, h2 814,567, peak 432 MB.
+  - **build15** (Hy4): an exact phase-1 distance (small IDA*
+    past the table's depth-9 reach) threaded into the search
+    start + a stronger exact lower bound — practice 835,615,
+    h1 **805,339**, h2 **821,046**, peaks ≤433 MB.
+  - **build16** (GPT-6.2 Astra): a pure speed build — exact
+    child-move masks for the last five phase-1 plies,
+    permutation-coordinate replay at subgroup leaves, finish-map
+    frontier skipped — scores identical to build15 on all three
+    sets, practice byte-identical, walls ~40% lower
+    (42.8–44.9 s vs 70.8–74.0 s same-rig), peaks 413–419 MB.
+- **build16 is the counted entry** (supersedes build12): swapped
+  in on dedd's tap 30 Nov ~17:45, entry commit
+  db86da20f3a1a39a1ee2f549b809aaebbfb6368d, kit check 6/0,
+  submission 01a22bd2-2d7a-7240-af02-a7dba9e97965, server stage
+  "scored", main.ts 136,309 B.
+- The open problem carried forward: practice i009 still stands
+  at 18. Astra's patch also carried a paired left-move search
+  (two roots differing by left multiplication share one phase-1
+  tree; test the second finish at the leaf) — not connected to
+  the production schedule, but it experimentally produced a 17
+  for i009 in the sandbox. First hard evidence the 17 is
+  findable; the integration is brick-seven feed material for
+  the next campaign, not a pre-deadline step.
+
+— Written by sidE, 30 Nov 2026 — brick seven build arc, continued
